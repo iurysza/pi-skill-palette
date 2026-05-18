@@ -11,10 +11,11 @@
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
-import { matchesKey, Container, Text, truncateToWidth, visibleWidth } from "@mariozechner/pi-tui";
+import { matchesKey, Container, Text } from "@mariozechner/pi-tui";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
+import { spawn } from "node:child_process";
 
 interface Skill {
 	name: string;
@@ -205,6 +206,15 @@ function loadSkillFromFile(filePath: string, skillsByName: Map<string, Skill>): 
 	}
 }
 
+/**
+ * Load skills from known directories
+ * Matches pi's skill loading order:
+ * 1. ~/.codex/skills (recursive)
+ * 2. ~/.claude/skills (claude format - one level)
+ * 3. ${cwd}/.claude/skills (claude format - one level)
+ * 4. ~/.pi/agent/skills (recursive)
+ * 5. ${cwd}/.pi/skills (recursive)
+ */
 function loadSkills(): Skill[] {
 	const skillsByName = new Map<string, Skill>();
 
@@ -230,6 +240,7 @@ function loadSkills(): Skill[] {
 		if (visitedAncestors.has(currentDir)) break;
 		visitedAncestors.add(currentDir);
 
+		// Check for git root — stop if we find one after processing it
 		const isGitRoot = fs.existsSync(path.join(currentDir, ".git"));
 
 		const agentsSkills = path.join(currentDir, ".agents", "skills");
@@ -241,6 +252,7 @@ function loadSkills(): Skill[] {
 		currentDir = path.dirname(currentDir);
 	}
 
+	// Sort alphabetically by name
 	return Array.from(skillsByName.values()).sort((a, b) => a.name.localeCompare(b.name));
 }
 
@@ -340,6 +352,7 @@ function filterSkills(skills: Skill[], query: string): Skill[] {
  * Confirmation Dialog Component
  */
 class ConfirmDialog {
+	readonly width = 44;
 	private selected = 1; // 0 = Remove, 1 = Keep (default to Keep)
 	private timeoutId: ReturnType<typeof setTimeout> | null = null;
 	private remainingSeconds = 30;
@@ -405,7 +418,8 @@ class ConfirmDialog {
 	}
 
 	render(width: number): string[] {
-		const innerW = width - 2;
+		const w = Math.min(this.width, width - 4);
+		const innerW = w - 2;
 		const lines: string[] = [];
 
 		// Theme-aware color helpers
@@ -420,16 +434,19 @@ class ConfirmDialog {
 		const italic = (s: string) => `\x1b[3m${s}\x1b[23m`;
 		const inverse = (s: string) => `\x1b[7m${s}\x1b[27m`;
 
-		const visLen = visibleWidth;
+		const visLen = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "").length;
 
-		const center = (s: string, len: number) => {
-			const truncated = truncateToWidth(s, len, "…");
-			const padding = Math.max(0, len - visLen(truncated));
-			const left = Math.floor(padding / 2);
-			return " ".repeat(left) + truncated + " ".repeat(padding - left);
+		const pad = (s: string, len: number) => {
+			return s + " ".repeat(Math.max(0, len - visLen(s)));
 		};
 
-		const row = (content: string) => border("│") + truncateToWidth(" " + content, innerW, "…", true) + border("│");
+		const center = (s: string, len: number) => {
+			const padding = Math.max(0, len - visLen(s));
+			const left = Math.floor(padding / 2);
+			return " ".repeat(left) + s + " ".repeat(padding - left);
+		};
+
+		const row = (content: string) => border("│") + pad(" " + content, innerW) + border("│");
 		const centerRow = (content: string) => border("│") + center(content, innerW) + border("│");
 		const emptyRow = () => border("│") + " ".repeat(innerW) + border("│");
 
@@ -494,6 +511,7 @@ class ConfirmDialog {
  * Skill Palette Overlay Component
  */
 class SkillPaletteComponent {
+	readonly width = 70;
 	private allSkills: Skill[];
 	private filtered: Skill[];
 	private selected = 0;
@@ -502,10 +520,16 @@ class SkillPaletteComponent {
 	private inactivityTimeout: ReturnType<typeof setTimeout> | null = null;
 	private static readonly INACTIVITY_MS = 60000; // Auto-dismiss after 60s of no input
 
+	private previewMode = false;
+	private previewScrollOffset = 0;
+	private previewContentLines: string[] = [];
+	private previewSkillName = "";
+	private readonly PREVIEW_MAX_VISIBLE = 10;
+
 	constructor(
 		skills: Skill[],
 		queuedSkill: Skill | null,
-		private done: (skill: Skill | null, action: "select" | "unqueue" | "cancel") => void
+		private done: (skill: Skill | null, action: "select" | "unqueue" | "cancel" | "edit") => void
 	) {
 		this.allSkills = skills;
 		this.filtered = skills;
@@ -527,6 +551,65 @@ class SkillPaletteComponent {
 		if (matchesKey(data, "escape")) {
 			this.cleanup();
 			this.done(null, "cancel");
+			return;
+		}
+
+		if (matchesKey(data, "tab")) {
+			if (this.previewMode) {
+				this.previewMode = false;
+			} else {
+				const skill = this.filtered[this.selected];
+				if (skill) {
+					this.previewSkillName = skill.name;
+					try {
+						const content = getSkillContent(skill);
+						const trimmed = content.trim();
+						if (trimmed === "") {
+							this.previewContentLines = ["[No content]"];
+						} else {
+							// Strip any embedded ANSI codes so they don't break our layout
+							this.previewContentLines = trimmed
+								.split("\n")
+								.map((line) => line.replace(/\x1b\[[0-9;]*m/g, ""));
+						}
+					} catch {
+						this.previewContentLines = ["[Error reading skill file]"];
+					}
+					this.previewScrollOffset = 0;
+					this.previewMode = true;
+				}
+			}
+			return;
+		}
+
+		if ((data === "e" || data === "E") && this.previewMode) {
+			const skill = this.filtered[this.selected];
+			if (skill) {
+				this.cleanup();
+				this.done(skill, "edit");
+			}
+			return;
+		}
+
+		if (this.previewMode) {
+			if (matchesKey(data, "escape")) {
+				this.previewMode = false;
+				return;
+			}
+			if (matchesKey(data, "return")) {
+				// no-op by design
+				return;
+			}
+			if (matchesKey(data, "up")) {
+				this.previewScrollOffset = Math.max(0, this.previewScrollOffset - 1);
+				return;
+			}
+			if (matchesKey(data, "down")) {
+				const maxOffset = Math.max(0, this.previewContentLines.length - this.PREVIEW_MAX_VISIBLE);
+				this.previewScrollOffset = Math.min(maxOffset, this.previewScrollOffset + 1);
+				return;
+			}
+			// Ignore all other keys (including printable chars)
 			return;
 		}
 
@@ -579,7 +662,8 @@ class SkillPaletteComponent {
 	}
 
 	render(width: number): string[] {
-		const innerW = width - 2;
+		const w = Math.min(this.width, width - 4);
+		const innerW = w - 2;
 		const lines: string[] = [];
 
 		// Theme-aware color helpers
@@ -596,9 +680,18 @@ class SkillPaletteComponent {
 		const bold = (s: string) => `\x1b[1m${s}\x1b[22m`;
 		const italic = (s: string) => `\x1b[3m${s}\x1b[23m`;
 
-		const visLen = visibleWidth;
+		const visLen = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "").length;
 
-		const row = (content: string) => border("│") + truncateToWidth(" " + content, innerW, "…", true) + border("│");
+		const pad = (s: string, len: number) => {
+			return s + " ".repeat(Math.max(0, len - visLen(s)));
+		};
+
+		const truncate = (s: string, maxLen: number) => {
+			if (s.length <= maxLen) return s;
+			return s.slice(0, maxLen - 1) + "…";
+		};
+
+		const row = (content: string) => border("│") + pad(" " + content, innerW) + border("│");
 		const emptyRow = () => border("│") + " ".repeat(innerW) + border("│");
 
 		// Top border with title
@@ -613,52 +706,75 @@ class SkillPaletteComponent {
 		// Search input - clean underlined style
 		const cursor = selected("│");
 		const searchIconChar = searchIcon("◎");
-		const queryDisplay = this.query
-			? `${this.query}${cursor}`
-			: `${cursor}${placeholder(italic("type to filter..."))}`;
-		lines.push(row(`${searchIconChar}  ${queryDisplay}`));
+		const queryDisplay = this.query || placeholder(italic("type to filter..."));
+		lines.push(row(`${searchIconChar}  ${queryDisplay}${cursor}`));
 
 		lines.push(emptyRow());
 
 		// Divider
 		lines.push(border("├" + "─".repeat(innerW) + "┤"));
 
-		// Skills list
-		const maxVisible = 8;
-		const startIndex = Math.max(0, Math.min(this.selected - Math.floor(maxVisible / 2), this.filtered.length - maxVisible));
-		const endIndex = Math.min(startIndex + maxVisible, this.filtered.length);
+		// Skills list or preview block
+		if (this.previewMode) {
+			lines.push(emptyRow());
+			lines.push(row(`${selected("▸")} Preview: ${bold(this.previewSkillName)}`));
+			lines.push(border("├" + "─".repeat(innerW) + "┤"));
+			lines.push(emptyRow());
 
-		if (this.filtered.length === 0) {
-			lines.push(emptyRow());
-			lines.push(row(hint(italic("No matching skills"))));
-			lines.push(emptyRow());
-		} else {
-			lines.push(emptyRow());
-			for (let i = startIndex; i < endIndex; i++) {
-				const skill = this.filtered[i];
-				const isSelected = i === this.selected;
-				const isQueued = skill.name === this.queuedSkillName;
-				
-				// Build the skill line
-				const prefix = isSelected ? selected("▸") : border("·");
-				const queuedBadge = isQueued ? ` ${queued("●")}` : "";
-				const nameStr = isSelected ? bold(selectedText(skill.name)) : skill.name;
-				const maxDescLen = Math.max(0, innerW - visLen(skill.name) - 12);
-				const descStr = maxDescLen > 3 ? description(truncateToWidth(skill.description, maxDescLen, "…")) : "";
-				
-				const separator = descStr ? `  ${border("—")}  ` : "";
-				const skillLine = `${prefix} ${nameStr}${queuedBadge}${separator}${descStr}`;
-				lines.push(row(skillLine));
+			const maxLineLen = innerW - 1;
+			const start = this.previewScrollOffset;
+			const end = Math.min(start + this.PREVIEW_MAX_VISIBLE, this.previewContentLines.length);
+			for (let i = start; i < end; i++) {
+				const displayLine = truncate(this.previewContentLines[i], maxLineLen);
+				lines.push(row(description(displayLine)));
 			}
 			lines.push(emptyRow());
 
-			// Scroll position indicator - rainbow dots
-			if (this.filtered.length > maxVisible) {
-				const prog = Math.round(((this.selected + 1) / this.filtered.length) * 10);
+			if (this.previewContentLines.length > this.PREVIEW_MAX_VISIBLE) {
+				const visibleCount = end - start;
+				const prog = Math.round(((this.previewScrollOffset + visibleCount) / this.previewContentLines.length) * 10);
 				const progressBar = rainbowProgress(prog, 10);
-				const countStr = `${this.selected + 1}/${this.filtered.length}`;
+				const countStr = `${this.previewScrollOffset + 1}-${Math.min(this.previewContentLines.length, this.previewScrollOffset + this.PREVIEW_MAX_VISIBLE)}/${this.previewContentLines.length}`;
 				lines.push(row(`${progressBar}  ${hint(countStr)}`));
 				lines.push(emptyRow());
+			}
+		} else {
+			const maxVisible = 8;
+			const startIndex = Math.max(0, Math.min(this.selected - Math.floor(maxVisible / 2), this.filtered.length - maxVisible));
+			const endIndex = Math.min(startIndex + maxVisible, this.filtered.length);
+
+			if (this.filtered.length === 0) {
+				lines.push(emptyRow());
+				lines.push(row(hint(italic("No matching skills"))));
+				lines.push(emptyRow());
+			} else {
+				lines.push(emptyRow());
+				for (let i = startIndex; i < endIndex; i++) {
+					const skill = this.filtered[i];
+					const isSelected = i === this.selected;
+					const isQueued = skill.name === this.queuedSkillName;
+					
+					// Build the skill line
+					const prefix = isSelected ? selected("▸") : border("·");
+					const queuedBadge = isQueued ? ` ${queued("●")}` : "";
+					const nameStr = isSelected ? bold(selectedText(skill.name)) : skill.name;
+					const maxDescLen = Math.max(0, innerW - visLen(skill.name) - 12);
+					const descStr = maxDescLen > 3 ? description(truncate(skill.description, maxDescLen)) : "";
+					
+					const separator = descStr ? `  ${border("—")}  ` : "";
+					const skillLine = `${prefix} ${nameStr}${queuedBadge}${separator}${descStr}`;
+					lines.push(row(skillLine));
+				}
+				lines.push(emptyRow());
+
+				// Scroll position indicator - rainbow dots
+				if (this.filtered.length > maxVisible) {
+					const prog = Math.round(((this.selected + 1) / this.filtered.length) * 10);
+					const progressBar = rainbowProgress(prog, 10);
+					const countStr = `${this.selected + 1}/${this.filtered.length}`;
+					lines.push(row(`${progressBar}  ${hint(countStr)}`));
+					lines.push(emptyRow());
+				}
 			}
 		}
 
@@ -668,9 +784,14 @@ class SkillPaletteComponent {
 		lines.push(emptyRow());
 
 		// Footer hints - minimal and elegant
-		const hints = this.queuedSkillName 
-			? `${italic("↑↓")} navigate  ${italic("enter")} select${hint("/")}unqueue  ${italic("esc")} cancel`
-			: `${italic("↑↓")} navigate  ${italic("enter")} select  ${italic("esc")} cancel`;
+		let hints: string;
+		if (this.previewMode) {
+			hints = `${italic("↑↓")} scroll  ${italic("tab")} close preview  ${italic("E")} open in vim  ${italic("esc")} exit preview`;
+		} else if (this.queuedSkillName) {
+			hints = `${italic("↑↓")} navigate  ${italic("enter")} select${hint("/")}unqueue  ${italic("tab")} preview  ${italic("esc")} cancel`;
+		} else {
+			hints = `${italic("↑↓")} navigate  ${italic("enter")} select  ${italic("tab")} preview  ${italic("esc")} cancel`;
+		}
 		lines.push(row(hint(hints)));
 
 		// Bottom border
@@ -756,13 +877,13 @@ export default function skillPaletteExtension(pi: ExtensionAPI): void {
 			}
 
 			// Show the overlay and wait for result
-			const result = await ctx.ui.custom<{ skill: Skill | null; action: "select" | "unqueue" | "cancel" }>(
+			const result = await ctx.ui.custom<{ skill: Skill | null; action: "select" | "unqueue" | "cancel" | "edit" }>(
 				(_tui, _theme, _keybindings, done) => new SkillPaletteComponent(
 					skills,
 					state.queuedSkill,
 					(skill, action) => done({ skill, action })
 				),
-				{ overlay: true, overlayOptions: { anchor: "center", width: 70 } }
+				{ overlay: true }
 			);
 
 			if (result.action === "select" && result.skill) {
@@ -770,6 +891,20 @@ export default function skillPaletteExtension(pi: ExtensionAPI): void {
 				ctx.ui.setStatus("skill", `📚 ${result.skill.name}`);
 				ctx.ui.setWidget("skill", [`\x1b[2m📚 Skill: \x1b[0m\x1b[36m${result.skill.name}\x1b[0m\x1b[2m — will be applied to next message\x1b[0m`]);
 				ctx.ui.notify(`Skill queued: ${result.skill.name}`, "info");
+			} else if (result.action === "edit" && result.skill) {
+				if (process.env.TMUX) {
+					const proc = spawn(
+						"tmux",
+						["split-window", "-h", "nvim", result.skill.filePath],
+						{ detached: true, stdio: "ignore" }
+					);
+					proc.unref();
+					proc.on("error", () => {
+						ctx.ui.notify("Failed to open editor. Is tmux installed?", "error");
+					});
+				} else {
+					ctx.ui.notify("Run inside tmux to use editor", "warning");
+				}
 			} else if (result.action === "unqueue" && result.skill) {
 				// Show confirmation dialog
 				const confirmed = await ctx.ui.custom<boolean>(
@@ -778,7 +913,7 @@ export default function skillPaletteExtension(pi: ExtensionAPI): void {
 						dialog.setRequestRender(() => tui.requestRender());
 						return dialog;
 					},
-					{ overlay: true, overlayOptions: { anchor: "center", width: 44 } }
+					{ overlay: true }
 				);
 
 				if (confirmed) {
